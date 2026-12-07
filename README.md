@@ -27,7 +27,7 @@ brew tap choufeng/qk && brew install qk
 | `qk set` | Interactive global configuration for qk |
 | `qk gc` | AI-powered commit message generator |
 | `qk rebase [branch]` | Conflict-aware rebase with lockfile auto-regeneration (pre-checks via merge-tree, auto-reinstalls lockfile-only conflicts) |
-| `qk gpr` | AI-powered Pull Request generator (optional: `qk gpr "<extra LLM instructions>"`) |
+| `qk gpr` | AI-powered Pull Request generator (optional: `qk gpr "<extra LLM instructions>"`; `--full-diff` disables diff compression) |
 | `qk pack` | Chain-build packages and apps based on dependency order |
 | `qk pack-watch` | Check and clean up residual processes from pack |
 | `qk chat [prompt]` | Test AI integration with LangChain |
@@ -49,6 +49,27 @@ qk gc
 
 # Create a Pull Request with AI
 qk gpr
+
+# Send the raw, uncompressed diff to the AI
+qk gpr --full-diff
+```
+
+`qk gpr` compresses what it sends to the model, because oversized prompts are
+the main cause of provider 429 (rate limit / quota) errors:
+
+- lockfiles (`bun.lock`, `package-lock.json`, …) are summarised, never sent
+- build output, minified files, maps, snapshots and `node_modules` are skipped
+- a hard character budget is enforced; oversized diffs fall back to a file list
+  plus a hunk index plus the most relevant file diffs
+- on a 429 it retries once with an even smaller payload before opening an editor
+
+Configure it under `git` in `~/.config/qk/config.yaml`:
+
+```yaml
+git:
+  diffMode: smart      # smart (default) | full | stat
+  diffExclude: []      # extra globs to hide, e.g. ["**/fixtures/**"]
+  maxDiffChars: 80000  # budget for the diff section (~23k tokens)
 ```
 
 ### Package Building
