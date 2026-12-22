@@ -12,13 +12,13 @@ import {
   getCurrentBranch,
   getMainBranch,
   getBranchCommits,
-  getBranchDiff,
   extractTicket,
   pushBranch,
   hasGhCli,
   hasRemoteTracking,
   remoteBranchExists,
 } from '../../lib/git/index.mjs'
+import { buildDiffPayload } from '../../lib/git/diff-payload.mjs'
 import { fileURLToPath } from 'url'
 import { dirname, join } from 'path'
 
@@ -74,11 +74,12 @@ async function checkVersionUpgrade() {
 export async function run(args) {
   // Parse flags from args; remaining positional arg = extra hint for the LLM
   const flatArgs = args.flat().filter(a => typeof a === 'string' && !a.includes('Command') && !a.startsWith('{'))
-  const flags = ['--dry-run', '-n', '--no-verify', '-nv', '--no-edit']
+  const flags = ['--dry-run', '-n', '--no-verify', '-nv', '--no-edit', '--full-diff']
   const hint = flatArgs.find(a => !flags.includes(a)) || ''
   const dryRun = flatArgs.includes('--dry-run') || flatArgs.includes('-n')
   const noVerify = flatArgs.includes('--no-verify') || flatArgs.includes('-nv')
   const noEdit = flatArgs.includes('--no-edit')
+  const forceFullDiff = flatArgs.includes('--full-diff')
 
   p.intro(chalk.bgCyan.black(' QK · GPR '))
 
@@ -98,14 +99,27 @@ export async function run(args) {
       process.exit(1)
     }
 
-    // 3. Get branch data
+    // 3. Get branch data (diff is compressed to a bounded payload to avoid 429s)
+    const config = new ConfigManager()
+    const autoPR = config.get('git.autoPR')
+    const diffMode = forceFullDiff ? 'full' : (config.get('git.diffMode') || 'smart')
+    const diffExclude = config.get('git.diffExclude') || []
+    const maxDiffChars = config.get('git.maxDiffChars') || 80000
+
     const analyzeSpinner = p.spinner()
     analyzeSpinner.start(`Analyzing branch '${currentBranch}'...`)
     const commits = await getBranchCommits()
-    const diff = await getBranchDiff()
-    analyzeSpinner.stop(`Branch '${currentBranch}' analyzed`)
+    // `payload` may be downgraded (smart → stat) if the provider rate-limits us
+    let payload = await buildDiffPayload({
+      base: mainBranch,
+      mode: diffMode,
+      exclude: diffExclude,
+      maxChars: maxDiffChars,
+    })
+    analyzeSpinner.stop(`Branch '${currentBranch}' analyzed · ${describePayload(payload)}`)
 
-    if (commits.length === 0 && !diff.trim()) {
+    const hasDiff = payload.mode === 'full' ? payload.text.trim().length > 0 : payload.fileCount > 0
+    if (commits.length === 0 && !hasDiff) {
       p.cancel('No changes found vs main branch. Nothing to PR.')
       process.exit(0)
     }
@@ -133,16 +147,14 @@ export async function run(args) {
       ? '[QA: None]'
       : '{{Based on code changes, determine QA: Verify (UI/user-visible changes) or QA: None (backend/config/docs)}}'
 
-    // 8. Inject placeholders
-    const config = new ConfigManager()
+    // 8. Inject placeholders (diff injected per attempt so it can be downgraded)
     const language = config.get('ai.language') || 'en'
     const provider = config.get('ai.provider')
-    const autoPR = config.get('git.autoPR')
-    const prompt = template
+    const buildPrompt = (diffText) => template
       .replace(/\{\{LANGUAGE\}\}/g, language)
       .replace(/\{\{TICKET\}\}/g, ticket || 'No ticket found')
       .replace(/\{\{COMMITS\}\}/g, commitSummary)
-      .replace(/\{\{DIFF\}\}/g, diff || 'No diff available')
+      .replace(/\{\{DIFF\}\}/g, diffText || 'No diff available')
       .replace(/\{\{QA_SECTION\}\}/g, qaSection)
       .replace(/\{\{EXTRA_HINT\}\}/g, hint)
 
@@ -196,6 +208,7 @@ export async function run(args) {
 
     // 11. Reuse existing PR content when updating / reopening; generate fresh for new PR
     let prContent
+    let aiRateLimited = false
     if (prAction !== 'create') {
       const fetchSpinner = p.spinner()
       fetchSpinner.start('Pull Request already exists, fetching current content...')
@@ -215,16 +228,44 @@ export async function run(args) {
       // 12. Call AI with spinner (only for new PR)
       const aiSpinner = p.spinner()
       if (hint) p.log.info(`Extra hint: ${chalk.cyan(hint)}`)
-      aiSpinner.start(`Generating PR content via ${provider}...`)
-      let response
-      try {
-        response = await launch(prompt, { temperature: 0.3 })
-        aiSpinner.stop('PR content generated.')
-      } catch (err) {
-        aiSpinner.stop('AI generation failed.', 1)
-        throw err
+
+      // Attempt chain: current diff → `stat` diff on rate limit
+      const modesToTry = payload.mode === 'stat' ? ['stat'] : [payload.mode, 'stat']
+      let lastError = null
+
+      for (let i = 0; i < modesToTry.length; i++) {
+        const mode = modesToTry[i]
+        if (i > 0) {
+          payload = await buildDiffPayload({ base: mainBranch, mode, exclude: diffExclude, maxChars: maxDiffChars })
+        }
+        aiSpinner.start(`Generating PR content via ${provider} · ${describePayload(payload)}`)
+        try {
+          const response = await launch(buildPrompt(payload.text), { temperature: 0.3 })
+          aiSpinner.stop('PR content generated.')
+          prContent = parsePrContent(response.content)
+          if (i > 0) p.log.info(`Recovered after rate limit using the ${mode} diff.`)
+          lastError = null
+          break
+        } catch (err) {
+          lastError = err
+          if (!isRateLimitError(err) || mode === modesToTry[modesToTry.length - 1]) {
+            aiSpinner.stop('AI generation failed.', 1)
+            break
+          }
+          aiSpinner.stop(`AI rate limited (429) with ${mode} diff — retrying with a smaller one...`, 1)
+          await new Promise(resolve => setTimeout(resolve, 1500))
+        }
       }
-      prContent = parsePrContent(response.content)
+
+      if (!prContent) {
+        if (isRateLimitError(lastError) && autoPR !== true) {
+          p.log.warn('AI rate limit persists. Opening an empty editor so you can write the PR yourself.')
+          prContent = { title: '', description: '' }
+          aiRateLimited = true
+        } else {
+          throw lastError
+        }
+      }
     }
 
     // 12.1 E2E tag selection (only for new PRs)
@@ -272,10 +313,16 @@ export async function run(args) {
       }
     }
 
-    // 12.3 Open editor (unless --no-edit, --dry-run, autoPR, or PR already exists)
-    if (!noEdit && !dryRun && autoPR !== true && prAction === 'create') {
+    // 12.3 Open editor (unless --no-edit, --dry-run, autoPR, or PR already exists).
+    // On AI rate limit, always open an empty editor so the user can write manually.
+    const shouldOpenEditor = aiRateLimited
+      ? autoPR !== true
+      : (!noEdit && !dryRun && autoPR !== true && prAction === 'create')
+    if (shouldOpenEditor) {
       const tmpFile = `/tmp/qk-pr-${Date.now()}.md`
       const editorContent = [
+        `<!-- diff sent to AI: ${describePayload(payload)} -->`,
+        '',
         '# PR Title',
         prContent.title,
         '',
@@ -374,6 +421,41 @@ export async function run(args) {
     p.cancel(`Error: ${error.message}`)
     process.exit(1)
   }
+}
+
+/**
+ * Short human-readable summary of a diff payload
+ * @param {{mode: string, fileCount: number, insertions: number, deletions: number, estimatedTokens: number, skippedFiles?: string[], noisyFiles?: string[]}} payload
+ * @returns {string}
+ */
+function describePayload(payload) {
+  const parts = [`${payload.fileCount} files (+${payload.insertions} -${payload.deletions})`]
+  parts.push(`~${formatTokens(payload.estimatedTokens)} tokens`)
+  if (payload.mode !== 'full') parts.push(`${payload.mode} diff`)
+  if (payload.skippedFiles?.length) parts.push(`${payload.skippedFiles.length} omitted`)
+  if (payload.noisyFiles?.length) parts.push(`${payload.noisyFiles.length} noise hidden`)
+  return parts.join(' · ')
+}
+
+/**
+ * Format a token count for display
+ * @param {number} tokens
+ * @returns {string}
+ */
+function formatTokens(tokens) {
+  return tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}k` : String(tokens)
+}
+
+/**
+ * Detect AI provider rate-limit (429) errors
+ * @param {Error} err
+ * @returns {boolean}
+ */
+function isRateLimitError(err) {
+  const status = err?.status ?? err?.code ?? err?.response?.status
+  if (status === 429) return true
+  const msg = `${err?.message || ''} ${err?.cause?.message || ''}`
+  return /\b429\b|rate limit|rate_limit|RESOURCE_EXHAUSTED|too many requests|quota exceeded/i.test(msg)
 }
 
 /**
